@@ -1,5 +1,8 @@
 import html
+import io
 import os
+from datetime import datetime, timedelta, timezone
+from PIL import Image, ImageDraw, ImageFont
 from telegram import (
     BotCommand,
     InlineKeyboardButton,
@@ -25,6 +28,7 @@ VALID_DENOMINATIONS = (1, 2, 5, 10, 20, 50, 100, 200, 500)
 MAX_PIECES = 1000       # Max notes/coins per packet
 MAX_PACKETS = 100000    # Max packets per line
 MOBILE_MAX_COLS = 31    # Safe character width for Telegram mobile <pre> blocks
+IST = timezone(timedelta(hours=5, minutes=30))
 
 # Shown in the "What can this bot do?" box BEFORE a user taps Start (max 512 chars)
 BOT_DESCRIPTION = (
@@ -64,6 +68,29 @@ def format_inr(amount: int) -> str:
     return f"{sign}{','.join(reversed(groups))},{last_three}"
 
 
+def load_font(
+    size: int, bold: bool = False
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Load a TrueType font with ₹ support on Linux (Render/Koyeb), Windows, or macOS."""
+    candidates = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "C:/Windows/Fonts/arialbd.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        ]
+        if bold
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ]
+    )
+    for path in candidates:
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default(size=size)
+
+
 def parse_line(line: str) -> tuple[int, int, int] | None:
     """Parse and validate '<denomination> <pieces_per_packet> <packets>'."""
     cleaned = line.strip()
@@ -89,8 +116,8 @@ def parse_line(line: str) -> tuple[int, int, int] | None:
     return denom, pieces_per_packet, packets
 
 
-def build_receipt(raw_text: str) -> str | None:
-    """Parse lines, merge duplicate denominations, and build a mobile-safe receipt."""
+def parse_entries(raw_text: str) -> tuple[list[dict], int, int, list[str]]:
+    """Parse lines, merge duplicate denominations, and return structured rows."""
     merged: dict[int, dict] = {}
     invalid_lines: list[str] = []
 
@@ -116,28 +143,60 @@ def build_receipt(raw_text: str) -> str | None:
         except ValueError as err:
             invalid_lines.append(str(err))
 
-    if not merged and not invalid_lines:
-        return None
+    rows_data: list[dict] = []
+    for denom in sorted(merged.keys(), reverse=True):
+        data = merged[denom]
+        if len(data["pieces_set"]) == 1:
+            pcs_val = next(iter(data["pieces_set"]))
+            pkts_val = data["packets"]
+            pcs_short = str(pcs_val)
+            pkts_short = str(pkts_val)
+            pcs_display = format_inr(pcs_val)
+            pkts_display = format_inr(pkts_val)
+        else:
+            pcs_short = "mix"
+            pkts_short = "-"
+            pcs_display = "Mixed"
+            pkts_display = "-"
 
+        rows_data.append(
+            {
+                "denom": denom,
+                "pcs_short": pcs_short,
+                "pkts_short": pkts_short,
+                "pcs_display": pcs_display,
+                "pkts_display": pkts_display,
+                "notes": data["notes"],
+                "amount": data["amount"],
+            }
+        )
+
+    total_notes = sum(item["notes"] for item in rows_data)
+    grand_total = sum(item["amount"] for item in rows_data)
+    return rows_data, total_notes, grand_total, invalid_lines
+
+
+def build_text_receipt(
+    rows_data: list[dict],
+    total_notes: int,
+    grand_total: int,
+    invalid_lines: list[str],
+    prefix_html: str = "",
+) -> str:
+    """Build the fast mobile-safe HTML text receipt."""
     response_parts: list[str] = []
 
-    if merged:
-        sorted_denoms = sorted(merged.keys(), reverse=True)
-        grand_total = sum(data["amount"] for data in merged.values())
-
+    if rows_data:
         table_rows: list[str] = []
         fits_mobile = True
-        for denom in sorted_denoms:
-            data = merged[denom]
-            if len(data["pieces_set"]) == 1:
-                pcs_str = str(next(iter(data["pieces_set"])))
-                pkts_str = str(data["packets"])
-            else:
-                pcs_str = "mix"
-                pkts_str = "-"
-
-            amount_str = f"₹{format_inr(data['amount'])}"
-            row = f"Rs.{denom:<4} {pcs_str:>4} {pkts_str:>4} {amount_str:>11}"
+        for item in rows_data:
+            amount_str = f"₹{format_inr(item['amount'])}"
+            row = (
+                f"Rs.{item['denom']:<4} "
+                f"{item['pcs_short']:>4} "
+                f"{item['pkts_short']:>4} "
+                f"{amount_str:>11}"
+            )
             if len(row) > MOBILE_MAX_COLS:
                 fits_mobile = False
             table_rows.append(row)
@@ -149,29 +208,383 @@ def build_receipt(raw_text: str) -> str | None:
         else:
             sep = "-" * 28
             stacked_rows = [sep]
-            for denom in sorted_denoms:
-                data = merged[denom]
-                if len(data["pieces_set"]) == 1:
-                    pcs = next(iter(data["pieces_set"]))
-                    detail = f"{format_inr(pcs)} × {format_inr(data['packets'])}"
+            for item in rows_data:
+                if item["pcs_short"] != "mix":
+                    detail = f"{item['pcs_display']} × {item['pkts_display']}"
                 else:
-                    detail = f"{format_inr(data['notes'])} notes"
-                stacked_rows.append(f"Rs.{denom} ({detail})")
-                stacked_rows.append(f"{'= ₹' + format_inr(data['amount']):>28}")
+                    detail = f"{format_inr(item['notes'])} notes"
+                stacked_rows.append(f"Rs.{item['denom']} ({detail})")
+                stacked_rows.append(f"{'= ₹' + format_inr(item['amount']):>28}")
             stacked_rows.append(sep)
             pre_body = "\n".join(stacked_rows)
 
         response_parts.append(
+            f"{prefix_html}"
             f"<b>🧾 Cash Breakdown</b>\n"
             f"<pre>{html.escape(pre_body)}</pre>\n"
-            f"<b>Total: ₹{format_inr(grand_total)}</b>"
+            f"<b>Total: ₹{format_inr(grand_total)}</b> "
+            f"({format_inr(total_notes)} notes)"
         )
+    elif prefix_html:
+        response_parts.append(prefix_html.strip())
 
     if invalid_lines:
         skipped = "\n".join(f"• {html.escape(line)}" for line in invalid_lines)
         response_parts.append(f"⚠️ <b>Skipped invalid line(s):</b>\n{skipped}")
 
     return "\n\n".join(response_parts)
+
+
+def encode_receipt_callback(rows_data: list[dict]) -> str:
+    """
+    Encode receipt rows into a stateless callback_data string (<= 64 bytes)
+    so the button still works even after a server restart. Falls back to 'img:cache'
+    if the payload exceeds 64 bytes.
+    """
+    chunks = []
+    for item in rows_data:
+        if item["pcs_short"] == "mix":
+            chunks.append(f"{item['denom']}.M.{item['notes']}")
+        else:
+            chunks.append(
+                f"{item['denom']}.{item['pcs_short']}.{item['pkts_short']}"
+            )
+    payload = "img:" + ";".join(chunks)
+    if len(payload.encode("utf-8")) <= 64:
+        return payload
+    return "img:cache"
+
+
+def decode_receipt_callback(payload: str) -> tuple[list[dict], int, int]:
+    """Decode stateless callback_data back into rows_data, total_notes, grand_total."""
+    raw = payload.removeprefix("img:")
+    rows_data: list[dict] = []
+    for chunk in raw.split(";"):
+        parts = chunk.split(".")
+        denom = int(parts[0])
+        if parts[1] == "M":
+            notes = int(parts[2])
+            pcs_display = "Mixed"
+            pkts_display = "-"
+        else:
+            pcs = int(parts[1])
+            pkts = int(parts[2])
+            notes = pcs * pkts
+            pcs_display = format_inr(pcs)
+            pkts_display = format_inr(pkts)
+
+        rows_data.append(
+            {
+                "denom": denom,
+                "pcs_display": pcs_display,
+                "pkts_display": pkts_display,
+                "notes": notes,
+                "amount": denom * notes,
+            }
+        )
+
+    total_notes = sum(item["notes"] for item in rows_data)
+    grand_total = sum(item["amount"] for item in rows_data)
+    return rows_data, total_notes, grand_total
+
+
+def generate_receipt_image(
+    rows_data: list[dict], total_notes: int, grand_total: int
+) -> io.BytesIO:
+    """Render a dark-themed cash breakdown receipt PNG in memory."""
+    width = 860
+    outer_pad = 36
+    card_pad = 34
+    header_h = 135
+    meta_h = 48
+    table_head_h = 52
+    row_h = 62
+    row_gap = 12
+    summary_h = 128
+    footer_h = 56
+
+    num_rows = len(rows_data)
+    rows_block_h = num_rows * row_h + max(0, num_rows - 1) * row_gap
+    height = (
+        outer_pad * 2
+        + card_pad
+        + header_h
+        + 18
+        + meta_h
+        + table_head_h
+        + rows_block_h
+        + 36
+        + summary_h
+        + 24
+        + footer_h
+    )
+
+    bg_dark = (12, 23, 38)
+    card_bg = (19, 34, 56)
+    card_border = (42, 65, 98)
+    banner_bg = (24, 44, 74)
+    row_even_bg = (31, 49, 77)
+    row_odd_bg = (22, 38, 63)
+    summary_bg = (27, 46, 75)
+    gold = (245, 194, 66)
+    white = (244, 247, 252)
+    muted = (158, 176, 201)
+    green = (46, 204, 113)
+    divider = (44, 66, 98)
+
+    img = Image.new("RGB", (width, height), bg_dark)
+    draw = ImageDraw.Draw(img)
+
+    f_title = load_font(30, bold=True)
+    f_sub = load_font(16, bold=False)
+    f_meta = load_font(16, bold=False)
+    f_th = load_font(17, bold=True)
+    f_row_bold = load_font(20, bold=True)
+    f_row = load_font(19, bold=False)
+    f_sum_label = load_font(15, bold=True)
+    f_sum_notes = load_font(26, bold=True)
+    f_sum_total = load_font(34, bold=True)
+    f_footer = load_font(15, bold=False)
+
+    card_x0, card_y0 = outer_pad, outer_pad
+    card_x1, card_y1 = width - outer_pad, height - outer_pad
+    draw.rounded_rectangle(
+        [card_x0, card_y0, card_x1, card_y1],
+        radius=24,
+        fill=card_bg,
+        outline=card_border,
+        width=2,
+    )
+
+    inner_x0 = card_x0 + card_pad
+    inner_x1 = card_x1 - card_pad
+    y = card_y0 + card_pad
+
+    draw.rounded_rectangle(
+        [inner_x0, y, inner_x1, y + header_h],
+        radius=16,
+        fill=banner_bg,
+    )
+    draw.text(
+        ((inner_x0 + inner_x1) // 2, y + 48),
+        "CASH PACKET CALCULATOR",
+        font=f_title,
+        fill=gold,
+        anchor="mm",
+    )
+    draw.text(
+        ((inner_x0 + inner_x1) // 2, y + 92),
+        "AUTOMATED CASH BREAKDOWN RECEIPT",
+        font=f_sub,
+        fill=muted,
+        anchor="mm",
+    )
+    y += header_h + 18
+
+    now_str = datetime.now(IST).strftime("%d-%b-%Y  •  %I:%M %p IST")
+    draw.text(
+        (inner_x0 + 6, y + 10),
+        f"Date: {now_str}",
+        font=f_meta,
+        fill=muted,
+        anchor="lm",
+    )
+    draw.text(
+        (inner_x1 - 6, y + 10),
+        "● Status: Verified",
+        font=f_meta,
+        fill=green,
+        anchor="rm",
+    )
+    y += 30
+    draw.line([(inner_x0, y), (inner_x1, y)], fill=divider, width=2)
+    y += 18
+
+    col_denom = inner_x0 + 22
+    col_pcs = inner_x0 + 235
+    col_pkts = inner_x0 + 375
+    col_notes = inner_x0 + 535
+    col_amt = inner_x1 - 22
+
+    draw.text((col_denom, y + 14), "Denom", font=f_th, fill=muted, anchor="lm")
+    draw.text((col_pcs, y + 14), "Pcs/Pkt", font=f_th, fill=muted, anchor="mm")
+    draw.text((col_pkts, y + 14), "Packets", font=f_th, fill=muted, anchor="mm")
+    draw.text((col_notes, y + 14), "Total Notes", font=f_th, fill=muted, anchor="mm")
+    draw.text((col_amt, y + 14), "Amount", font=f_th, fill=muted, anchor="rm")
+    y += table_head_h
+
+    for idx, item in enumerate(rows_data):
+        row_bg = row_even_bg if idx % 2 == 0 else row_odd_bg
+        draw.rounded_rectangle(
+            [inner_x0, y, inner_x1, y + row_h],
+            radius=12,
+            fill=row_bg,
+        )
+        cy = y + row_h // 2
+        draw.text(
+            (col_denom, cy),
+            f"Rs. {item['denom']}",
+            font=f_row_bold,
+            fill=white,
+            anchor="lm",
+        )
+        draw.text(
+            (col_pcs, cy), item["pcs_display"], font=f_row, fill=white, anchor="mm"
+        )
+        draw.text(
+            (col_pkts, cy), item["pkts_display"], font=f_row, fill=white, anchor="mm"
+        )
+        draw.text(
+            (col_notes, cy),
+            format_inr(item["notes"]),
+            font=f_row,
+            fill=white,
+            anchor="mm",
+        )
+        draw.text(
+            (col_amt, cy),
+            f"₹{format_inr(item['amount'])}",
+            font=f_row_bold,
+            fill=white,
+            anchor="rm",
+        )
+        y += row_h + row_gap
+
+    y += 14
+    draw.line([(inner_x0, y), (inner_x1, y)], fill=divider, width=2)
+    y += 22
+
+    draw.rounded_rectangle(
+        [inner_x0, y, inner_x1, y + summary_h],
+        radius=16,
+        fill=summary_bg,
+        outline=card_border,
+        width=1,
+    )
+    draw.text(
+        (inner_x0 + 26, y + 36), "TOTAL NOTES", font=f_sum_label, fill=muted, anchor="lm"
+    )
+    draw.text(
+        (inner_x0 + 26, y + 82),
+        f"{format_inr(total_notes)} Notes",
+        font=f_sum_notes,
+        fill=white,
+        anchor="lm",
+    )
+    draw.text(
+        (inner_x1 - 26, y + 36), "GRAND TOTAL", font=f_sum_label, fill=gold, anchor="rm"
+    )
+    draw.text(
+        (inner_x1 - 26, y + 80),
+        f"₹{format_inr(grand_total)}",
+        font=f_sum_total,
+        fill=gold,
+        anchor="rm",
+    )
+    y += summary_h + 24
+
+    draw.line([(inner_x0, y), (inner_x1, y)], fill=divider, width=1)
+    draw.text(
+        ((inner_x0 + inner_x1) // 2, y + 26),
+        "Verified Cash Calculation Slip  •  Generated via Telegram Bot",
+        font=f_footer,
+        fill=muted,
+        anchor="mm",
+    )
+
+    buffer = io.BytesIO()
+    buffer.name = "cash_receipt.png"
+    img.save(buffer, format="PNG", optimize=True)
+    buffer.seek(0)
+    return buffer
+
+
+async def send_text_with_image_button(
+    target_message,
+    context: ContextTypes.DEFAULT_TYPE,
+    raw_text: str,
+    prefix_html: str = "",
+) -> None:
+    """Send the fast text receipt first with an inline button to generate the image."""
+    rows_data, total_notes, grand_total, invalid_lines = parse_entries(raw_text)
+
+    if not rows_data and not invalid_lines:
+        await target_message.reply_text(
+            "Invalid format. Send 3 numbers per line:\n"
+            "<code>&lt;denomination&gt; &lt;pieces_per_packet&gt; &lt;packets&gt;</code>\n\n"
+            "Tap /help for rules or /sample to see a working example.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    text_body = build_text_receipt(
+        rows_data, total_notes, grand_total, invalid_lines, prefix_html=prefix_html
+    )
+
+    reply_markup = None
+    callback_payload = None
+    if rows_data:
+        callback_payload = encode_receipt_callback(rows_data)
+        reply_markup = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "🖼️ Generate Receipt Image",
+                        callback_data=callback_payload,
+                    )
+                ]
+            ]
+        )
+
+    sent_msg = await target_message.reply_text(
+        text_body,
+        parse_mode=ParseMode.HTML,
+        reply_markup=reply_markup,
+    )
+
+    # Also cache in user_data in case callback_payload fell back to 'img:cache'
+    if rows_data and callback_payload == "img:cache":
+        cache = context.user_data.setdefault("receipt_cache", {})
+        cache[sent_msg.message_id] = (rows_data, total_notes, grand_total)
+
+
+async def handle_generate_image_button(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Generate and send the receipt PNG when the user taps the inline button."""
+    query = update.callback_query
+    if not query or not query.data or not query.message:
+        return
+
+    await query.answer("Generating receipt image...")
+
+    if query.data == "img:cache":
+        cache = context.user_data.get("receipt_cache", {})
+        cached = cache.get(query.message.message_id)
+        if not cached:
+            await query.message.reply_text(
+                "This receipt expired after a server restart. "
+                "Please re-send your numbers to generate a new receipt image."
+            )
+            return
+        rows_data, total_notes, grand_total = cached
+    else:
+        rows_data, total_notes, grand_total = decode_receipt_callback(query.data)
+
+    image_buf = generate_receipt_image(rows_data, total_notes, grand_total)
+    caption = (
+        f"<b>🧾 Total: ₹{format_inr(grand_total)}</b> "
+        f"({format_inr(total_notes)} notes)"
+    )
+
+    await query.message.reply_photo(
+        photo=image_buf,
+        caption=caption,
+        parse_mode=ParseMode.HTML,
+    )
+
+    # Remove the button once the image has been generated to prevent duplicate taps
+    await query.edit_message_reply_markup(reply_markup=None)
 
 
 async def setup_bot_profile(application: Application) -> None:
@@ -203,7 +616,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "• <b>Loose notes/coins:</b> Use <code>1</code> as the 2nd number (e.g., <code>20 1 15</code>)\n"
         "• <b>Auto-merge:</b> Repeated denominations across lines are summed together\n"
         f"• <b>Limits:</b> Up to {MAX_PIECES:,} pcs/packet and {format_inr(MAX_PACKETS)} packets/line\n\n"
-        "Tap the button below to see a sample receipt, or send your numbers now:"
+        "Tap the button below to test it right away, or send your numbers now:"
     )
     keyboard = InlineKeyboardMarkup(
         [[InlineKeyboardButton("▶ Run Sample Calculation", callback_data="run_sample")]]
@@ -229,10 +642,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def sample_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    receipt = build_receipt(SAMPLE_INPUT)
-    await update.message.reply_text(
-        f"<b>Sample Input:</b>\n<pre>{SAMPLE_INPUT}</pre>\n\n{receipt}",
-        parse_mode=ParseMode.HTML,
+    prefix = f"<b>Sample Input:</b>\n<pre>{SAMPLE_INPUT}</pre>\n\n"
+    await send_text_with_image_button(
+        update.message, context, SAMPLE_INPUT, prefix_html=prefix
     )
 
 
@@ -241,28 +653,16 @@ async def handle_sample_button(
 ) -> None:
     query = update.callback_query
     await query.answer()
-    receipt = build_receipt(SAMPLE_INPUT)
-    await query.message.reply_text(
-        f"<b>Sample Input:</b>\n<pre>{SAMPLE_INPUT}</pre>\n\n{receipt}",
-        parse_mode=ParseMode.HTML,
+    prefix = f"<b>Sample Input:</b>\n<pre>{SAMPLE_INPUT}</pre>\n\n"
+    await send_text_with_image_button(
+        query.message, context, SAMPLE_INPUT, prefix_html=prefix
     )
 
 
 async def calculate_cash(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.text:
         return
-
-    receipt = build_receipt(update.message.text)
-    if receipt is None:
-        await update.message.reply_text(
-            "Invalid format. Send 3 numbers per line:\n"
-            "<code>&lt;denomination&gt; &lt;pieces_per_packet&gt; &lt;packets&gt;</code>\n\n"
-            "Tap /help for rules or /sample to see a working example.",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    await update.message.reply_text(receipt, parse_mode=ParseMode.HTML)
+    await send_text_with_image_button(update.message, context, update.message.text)
 
 
 def get_public_url() -> str:
@@ -293,6 +693,9 @@ def main() -> None:
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("sample", sample_command))
     app.add_handler(CallbackQueryHandler(handle_sample_button, pattern="^run_sample$"))
+    app.add_handler(
+        CallbackQueryHandler(handle_generate_image_button, pattern="^img:")
+    )
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, calculate_cash))
 
     print(f"Starting webhook on 0.0.0.0:{port} -> {public_url}/{url_path}")
