@@ -18,9 +18,16 @@ from telegram.ext import (
 
 SAMPLE_INPUT = "10 100 15\n20 100 10\n50 100 1\n100 100 1"
 
-# Shown in the "What can this bot do?" box BEFORE the user taps Start (max 512 chars)
+# Strict Indian currency denominations (notes and coins)
+VALID_DENOMINATIONS = (1, 2, 5, 10, 20, 50, 100, 200, 500)
+
+# Guardrails against accidental extra zeros or spam inputs
+MAX_PIECES = 1000       # Max notes/coins per packet
+MAX_PACKETS = 100000    # Max packets per line
+MOBILE_MAX_COLS = 31    # Safe character width for Telegram mobile <pre> blocks
+
 BOT_DESCRIPTION = (
-    "Calculate total cash from packet counts and denominations.\n\n"
+    "Calculate total cash from packet counts and Indian denominations.\n\n"
     "Send one line per entry:\n"
     "<denomination> <pieces_per_packet> <packets>\n\n"
     "Example:\n"
@@ -30,9 +37,8 @@ BOT_DESCRIPTION = (
     "100 100 1"
 )
 
-# Shown on the bot's profile page / share preview (max 120 chars)
 BOT_SHORT_DESCRIPTION = (
-    "Cash packet & denomination calculator. Send '<denom> <pieces> <packets>' per line."
+    "Indian cash packet calculator. Send '<denom> <pieces> <packets>' per line."
 )
 
 
@@ -54,25 +60,33 @@ def format_inr(amount: int) -> str:
 
 
 def parse_line(line: str) -> tuple[int, int, int] | None:
-    """Parse '<denomination> <pieces_per_packet> <packets>' from a line."""
+    """Parse and validate '<denomination> <pieces_per_packet> <packets>'."""
     cleaned = line.strip()
     if not cleaned:
         return None
 
     parts = cleaned.split()
     if len(parts) != 3 or not all(part.isdigit() for part in parts):
-        raise ValueError(cleaned)
+        raise ValueError(f"{cleaned} (expected 3 positive numbers)")
 
     denom, pieces_per_packet, packets = map(int, parts)
     if denom <= 0 or pieces_per_packet <= 0 or packets <= 0:
-        raise ValueError(cleaned)
+        raise ValueError(f"{cleaned} (values must be greater than 0)")
+
+    if denom not in VALID_DENOMINATIONS:
+        valid_str = ", ".join(map(str, VALID_DENOMINATIONS))
+        raise ValueError(f"{cleaned} (valid denominations: {valid_str})")
+    if pieces_per_packet > MAX_PIECES:
+        raise ValueError(f"{cleaned} (max {MAX_PIECES:,} pieces per packet)")
+    if packets > MAX_PACKETS:
+        raise ValueError(f"{cleaned} (max {format_inr(MAX_PACKETS)} packets)")
 
     return denom, pieces_per_packet, packets
 
 
 def build_receipt(raw_text: str) -> str | None:
-    """Parse multi-line input and return the formatted HTML receipt."""
-    entries: list[tuple[int, int, int, int]] = []
+    """Parse lines, merge duplicate denominations, and build a mobile-safe receipt."""
+    merged: dict[int, dict] = {}
     invalid_lines: list[str] = []
 
     for raw_line in raw_text.splitlines():
@@ -80,46 +94,80 @@ def build_receipt(raw_text: str) -> str | None:
             parsed = parse_line(raw_line)
             if parsed is not None:
                 denom, pieces, packets = parsed
-                amount = denom * pieces * packets
-                entries.append((denom, pieces, packets, amount))
+                notes = pieces * packets
+                amount = denom * notes
+                if denom not in merged:
+                    merged[denom] = {
+                        "pieces_set": {pieces},
+                        "packets": packets,
+                        "notes": notes,
+                        "amount": amount,
+                    }
+                else:
+                    merged[denom]["pieces_set"].add(pieces)
+                    merged[denom]["packets"] += packets
+                    merged[denom]["notes"] += notes
+                    merged[denom]["amount"] += amount
         except ValueError as err:
             invalid_lines.append(str(err))
 
-    if not entries:
+    if not merged and not invalid_lines:
         return None
 
-    # Sort highest denomination first
-    entries.sort(key=lambda item: item[0], reverse=True)
+    response_parts: list[str] = []
 
-    rows = [
-        f"{'Denom':<7} {'Pcs':>4} {'Pkts':>4} {'Amount':>11}",
-        "-" * 29,
-    ]
+    if merged:
+        sorted_denoms = sorted(merged.keys(), reverse=True)
+        grand_total = sum(data["amount"] for data in merged.values())
 
-    grand_total = 0
-    for denom, pieces, packets, amount in entries:
-        grand_total += amount
-        amount_str = f"₹{format_inr(amount)}"
-        rows.append(
-            f"Rs.{denom:<4} {pieces:>4} {packets:>4} {amount_str:>11}"
+        table_rows: list[str] = []
+        fits_mobile = True
+        for denom in sorted_denoms:
+            data = merged[denom]
+            if len(data["pieces_set"]) == 1:
+                pcs_str = str(next(iter(data["pieces_set"])))
+                pkts_str = str(data["packets"])
+            else:
+                # Same denomination entered with different packet sizes (e.g., bundles + loose notes)
+                pcs_str = "mix"
+                pkts_str = "-"
+
+            amount_str = f"₹{format_inr(data['amount'])}"
+            row = f"Rs.{denom:<4} {pcs_str:>4} {pkts_str:>4} {amount_str:>11}"
+            if len(row) > MOBILE_MAX_COLS:
+                fits_mobile = False
+            table_rows.append(row)
+
+        if fits_mobile:
+            header = f"{'Denom':<7} {'Pcs':>4} {'Pkts':>4} {'Amount':>11}"
+            sep = "-" * 29
+            pre_body = "\n".join([header, sep, *table_rows, sep])
+        else:
+            sep = "-" * 28
+            stacked_rows = [sep]
+            for denom in sorted_denoms:
+                data = merged[denom]
+                if len(data["pieces_set"]) == 1:
+                    pcs = next(iter(data["pieces_set"]))
+                    detail = f"{format_inr(pcs)} × {format_inr(data['packets'])}"
+                else:
+                    detail = f"{format_inr(data['notes'])} notes"
+                stacked_rows.append(f"Rs.{denom} ({detail})")
+                stacked_rows.append(f"{'= ₹' + format_inr(data['amount']):>28}")
+            stacked_rows.append(sep)
+            pre_body = "\n".join(stacked_rows)
+
+        response_parts.append(
+            f"<b>🧾 Cash Breakdown</b>\n"
+            f"<pre>{html.escape(pre_body)}</pre>\n"
+            f"<b>Total: ₹{format_inr(grand_total)}</b>"
         )
-
-    rows.append("-" * 29)
-
-    response = (
-        f"<b>🧾 Cash Breakdown</b>\n"
-        f"<pre>{html.escape(chr(10).join(rows))}</pre>\n"
-        f"<b>Total: ₹{format_inr(grand_total)}</b>"
-    )
 
     if invalid_lines:
         skipped = "\n".join(f"• {html.escape(line)}" for line in invalid_lines)
-        response += (
-            f"\n\n⚠️ <b>Skipped invalid line(s)</b> "
-            f"(expected 3 numbers):\n{skipped}"
-        )
+        response_parts.append(f"⚠️ <b>Skipped invalid line(s):</b>\n{skipped}")
 
-    return response
+    return "\n\n".join(response_parts)
 
 
 async def setup_bot_profile(application: Application) -> None:
@@ -131,22 +179,23 @@ async def setup_bot_profile(application: Application) -> None:
     await application.bot.set_my_commands(
         [
             BotCommand("start", "Welcome guide & quick example"),
-            BotCommand("help", "Input format instructions"),
+            BotCommand("help", "Input format & valid denominations"),
             BotCommand("sample", "Run a sample calculation"),
         ]
     )
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Triggered automatically when a first-time user taps Start."""
+    valid_list = ", ".join(map(str, VALID_DENOMINATIONS))
     welcome_text = (
         "👋 <b>Welcome to Cash Packet Calculator!</b>\n\n"
         "Send one line per denomination using <b>3 numbers</b>:\n"
         "<code>&lt;denomination&gt; &lt;pieces_per_packet&gt; &lt;packets&gt;</code>\n\n"
+        f"<b>Valid Denominations:</b> <code>{valid_list}</code>\n\n"
         "<b>Example:</b>\n"
         f"<pre>{SAMPLE_INPUT}</pre>\n"
-        "• <code>10 100 15</code> → Rs. 10 × 100 pcs × 15 pkts\n"
-        "• <code>20 1 15</code> → 15 loose notes of Rs. 20\n\n"
+        "• Duplicate denomination lines are merged automatically.\n"
+        "• Use <code>1</code> as the second number for loose notes (e.g., <code>20 1 15</code>).\n\n"
         "Tap the button below to test it right away, or type your numbers:"
     )
     keyboard = InlineKeyboardMarkup(
@@ -158,12 +207,14 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    valid_list = ", ".join(map(str, VALID_DENOMINATIONS))
     help_text = (
         "<b>Input Format Guide</b>\n\n"
         "Each line requires 3 space-separated positive integers:\n"
-        "1. <b>Denomination</b> (e.g., <code>10</code>, <code>20</code>, <code>50</code>, <code>100</code>)\n"
-        "2. <b>Pieces per packet</b> (use <code>1</code> for loose notes)\n"
-        "3. <b>Number of packets</b>\n\n"
+        f"1. <b>Denomination:</b> <code>{valid_list}</code>\n"
+        f"2. <b>Pieces per packet:</b> <code>1</code> for loose notes (max {MAX_PIECES:,})\n"
+        f"3. <b>Number of packets:</b> max {format_inr(MAX_PACKETS)}\n\n"
+        "<i>Repeated denominations across multiple lines are automatically summed.</i>\n\n"
         "<b>Sample Message:</b>\n"
         f"<pre>{SAMPLE_INPUT}</pre>"
     )
@@ -173,7 +224,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def sample_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     receipt = build_receipt(SAMPLE_INPUT)
     await update.message.reply_text(
-        f"<b>Sample Input:</b>\n<pre>{SAMPLE_INPUT}</pre>\n{receipt}",
+        f"<b>Sample Input:</b>\n<pre>{SAMPLE_INPUT}</pre>\n\n{receipt}",
         parse_mode=ParseMode.HTML,
     )
 
@@ -185,7 +236,7 @@ async def handle_sample_button(
     await query.answer()
     receipt = build_receipt(SAMPLE_INPUT)
     await query.message.reply_text(
-        f"<b>Sample Input:</b>\n<pre>{SAMPLE_INPUT}</pre>\n{receipt}",
+        f"<b>Sample Input:</b>\n<pre>{SAMPLE_INPUT}</pre>\n\n{receipt}",
         parse_mode=ParseMode.HTML,
     )
 
@@ -208,7 +259,6 @@ async def calculate_cash(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 def get_public_url() -> str:
-    """Resolve the public HTTPS base URL across Render, Koyeb, or custom hosts."""
     if os.getenv("PUBLIC_URL"):
         return os.environ["PUBLIC_URL"].rstrip("/")
     if os.getenv("RENDER_EXTERNAL_URL"):
