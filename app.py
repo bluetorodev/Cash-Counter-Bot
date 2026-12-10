@@ -26,19 +26,24 @@ MAX_PIECES = 1000       # Max notes/coins per packet
 MAX_PACKETS = 100000    # Max packets per line
 MOBILE_MAX_COLS = 31    # Safe character width for Telegram mobile <pre> blocks
 
+# Shown in the "What can this bot do?" box BEFORE a user taps Start (max 512 chars)
 BOT_DESCRIPTION = (
-    "Calculate total cash from packet counts and Indian denominations.\n\n"
-    "Send one line per entry:\n"
+    "Calculate total Indian currency from packet counts and denominations.\n\n"
+    "Format (one entry per line):\n"
     "<denomination> <pieces_per_packet> <packets>\n\n"
     "Example:\n"
     "10 100 15\n"
     "20 100 10\n"
     "50 100 1\n"
-    "100 100 1"
+    "100 100 1\n\n"
+    "• Valid notes/coins: ₹1, ₹2, ₹5, ₹10, ₹20, ₹50, ₹100, ₹200, ₹500\n"
+    "• Use 1 for loose notes (e.g., 20 1 15)\n"
+    "• Duplicate denominations merge automatically"
 )
 
+# Shown on the bot's profile page / share preview (max 120 chars)
 BOT_SHORT_DESCRIPTION = (
-    "Indian cash packet calculator. Send '<denom> <pieces> <packets>' per line."
+    "Indian cash packet & note calculator. Send '<denom> <pieces> <packets>' per line."
 )
 
 
@@ -128,7 +133,6 @@ def build_receipt(raw_text: str) -> str | None:
                 pcs_str = str(next(iter(data["pieces_set"])))
                 pkts_str = str(data["packets"])
             else:
-                # Same denomination entered with different packet sizes (e.g., bundles + loose notes)
                 pcs_str = "mix"
                 pkts_str = "-"
 
@@ -179,24 +183,27 @@ async def setup_bot_profile(application: Application) -> None:
     await application.bot.set_my_commands(
         [
             BotCommand("start", "Welcome guide & quick example"),
-            BotCommand("help", "Input format & valid denominations"),
+            BotCommand("help", "Input format, rules & limits"),
             BotCommand("sample", "Run a sample calculation"),
         ]
     )
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    valid_list = ", ".join(map(str, VALID_DENOMINATIONS))
+    """Triggered automatically when a first-time user taps Start."""
+    valid_list = ", ".join(f"₹{d}" for d in VALID_DENOMINATIONS)
     welcome_text = (
         "👋 <b>Welcome to Cash Packet Calculator!</b>\n\n"
-        "Send one line per denomination using <b>3 numbers</b>:\n"
+        "Send one line per denomination with <b>3 numbers</b>:\n"
         "<code>&lt;denomination&gt; &lt;pieces_per_packet&gt; &lt;packets&gt;</code>\n\n"
-        f"<b>Valid Denominations:</b> <code>{valid_list}</code>\n\n"
         "<b>Example:</b>\n"
         f"<pre>{SAMPLE_INPUT}</pre>\n"
-        "• Duplicate denomination lines are merged automatically.\n"
-        "• Use <code>1</code> as the second number for loose notes (e.g., <code>20 1 15</code>).\n\n"
-        "Tap the button below to test it right away, or type your numbers:"
+        "<b>How It Works:</b>\n"
+        f"• <b>Allowed currency:</b> {valid_list}\n"
+        "• <b>Loose notes/coins:</b> Use <code>1</code> as the 2nd number (e.g., <code>20 1 15</code>)\n"
+        "• <b>Auto-merge:</b> Repeated denominations across lines are summed together\n"
+        f"• <b>Limits:</b> Up to {MAX_PIECES:,} pcs/packet and {format_inr(MAX_PACKETS)} packets/line\n\n"
+        "Tap the button below to see a sample receipt, or send your numbers now:"
     )
     keyboard = InlineKeyboardMarkup(
         [[InlineKeyboardButton("▶ Run Sample Calculation", callback_data="run_sample")]]
@@ -207,14 +214,14 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    valid_list = ", ".join(map(str, VALID_DENOMINATIONS))
+    valid_list = ", ".join(f"₹{d}" for d in VALID_DENOMINATIONS)
     help_text = (
-        "<b>Input Format Guide</b>\n\n"
+        "<b>Input Format & Rules</b>\n\n"
         "Each line requires 3 space-separated positive integers:\n"
-        f"1. <b>Denomination:</b> <code>{valid_list}</code>\n"
+        f"1. <b>Denomination:</b> {valid_list}\n"
         f"2. <b>Pieces per packet:</b> <code>1</code> for loose notes (max {MAX_PIECES:,})\n"
         f"3. <b>Number of packets:</b> max {format_inr(MAX_PACKETS)}\n\n"
-        "<i>Repeated denominations across multiple lines are automatically summed.</i>\n\n"
+        "<i>Duplicate denominations on separate lines are merged automatically.</i>\n\n"
         "<b>Sample Message:</b>\n"
         f"<pre>{SAMPLE_INPUT}</pre>"
     )
@@ -250,7 +257,7 @@ async def calculate_cash(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.message.reply_text(
             "Invalid format. Send 3 numbers per line:\n"
             "<code>&lt;denomination&gt; &lt;pieces_per_packet&gt; &lt;packets&gt;</code>\n\n"
-            "Tap /help for instructions or /sample to see a working example.",
+            "Tap /help for rules or /sample to see a working example.",
             parse_mode=ParseMode.HTML,
         )
         return
