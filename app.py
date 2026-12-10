@@ -91,6 +91,24 @@ def load_font(
     return ImageFont.load_default(size=size)
 
 
+def fit_font(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    max_width: int,
+    start_size: int,
+    bold: bool = True,
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Shrink font size if needed so wide text stays within max_width."""
+    size = start_size
+    while size > 14:
+        font = load_font(size, bold=bold)
+        bbox = draw.textbbox((0, 0), text, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            return font
+        size -= 2
+    return load_font(14, bold=bold)
+
+
 def parse_line(line: str) -> tuple[int, int, int] | None:
     """Parse and validate '<denomination> <pieces_per_packet> <packets>'."""
     cleaned = line.strip()
@@ -291,8 +309,8 @@ def decode_receipt_callback(payload: str) -> tuple[list[dict], int, int]:
 def generate_receipt_image(
     rows_data: list[dict], total_notes: int, grand_total: int
 ) -> io.BytesIO:
-    """Render a dark-themed cash breakdown receipt PNG in memory."""
-    width = 860
+    """Render a dark-themed cash breakdown receipt PNG with non-overlapping columns."""
+    width = 960
     outer_pad = 36
     card_pad = 34
     header_h = 135
@@ -342,8 +360,6 @@ def generate_receipt_image(
     f_row_bold = load_font(20, bold=True)
     f_row = load_font(19, bold=False)
     f_sum_label = load_font(15, bold=True)
-    f_sum_notes = load_font(26, bold=True)
-    f_sum_total = load_font(34, bold=True)
     f_footer = load_font(15, bold=False)
 
     card_x0, card_y0 = outer_pad, outer_pad
@@ -358,8 +374,10 @@ def generate_receipt_image(
 
     inner_x0 = card_x0 + card_pad
     inner_x1 = card_x1 - card_pad
+    inner_w = inner_x1 - inner_x0
     y = card_y0 + card_pad
 
+    # Header banner
     draw.rounded_rectangle(
         [inner_x0, y, inner_x1, y + header_h],
         radius=16,
@@ -381,6 +399,7 @@ def generate_receipt_image(
     )
     y += header_h + 18
 
+    # Timestamp & status row
     now_str = datetime.now(IST).strftime("%d-%b-%Y  •  %I:%M %p IST")
     draw.text(
         (inner_x0 + 6, y + 10),
@@ -400,16 +419,17 @@ def generate_receipt_image(
     draw.line([(inner_x0, y), (inner_x1, y)], fill=divider, width=2)
     y += 18
 
-    col_denom = inner_x0 + 22
-    col_pcs = inner_x0 + 235
-    col_pkts = inner_x0 + 375
-    col_notes = inner_x0 + 535
-    col_amt = inner_x1 - 22
+    # Right-aligned numeric columns with ample spacing for multi-crore figures
+    col_denom = inner_x0 + 24        # Left-aligned
+    col_pcs = inner_x0 + 225         # Right-aligned
+    col_pkts = inner_x0 + 375        # Right-aligned
+    col_notes = inner_x0 + 565       # Right-aligned
+    col_amt = inner_x1 - 24          # Right-aligned
 
     draw.text((col_denom, y + 14), "Denom", font=f_th, fill=muted, anchor="lm")
-    draw.text((col_pcs, y + 14), "Pcs/Pkt", font=f_th, fill=muted, anchor="mm")
-    draw.text((col_pkts, y + 14), "Packets", font=f_th, fill=muted, anchor="mm")
-    draw.text((col_notes, y + 14), "Total Notes", font=f_th, fill=muted, anchor="mm")
+    draw.text((col_pcs, y + 14), "Pcs/Pkt", font=f_th, fill=muted, anchor="rm")
+    draw.text((col_pkts, y + 14), "Packets", font=f_th, fill=muted, anchor="rm")
+    draw.text((col_notes, y + 14), "Total Notes", font=f_th, fill=muted, anchor="rm")
     draw.text((col_amt, y + 14), "Amount", font=f_th, fill=muted, anchor="rm")
     y += table_head_h
 
@@ -429,17 +449,17 @@ def generate_receipt_image(
             anchor="lm",
         )
         draw.text(
-            (col_pcs, cy), item["pcs_display"], font=f_row, fill=white, anchor="mm"
+            (col_pcs, cy), item["pcs_display"], font=f_row, fill=white, anchor="rm"
         )
         draw.text(
-            (col_pkts, cy), item["pkts_display"], font=f_row, fill=white, anchor="mm"
+            (col_pkts, cy), item["pkts_display"], font=f_row, fill=white, anchor="rm"
         )
         draw.text(
             (col_notes, cy),
             format_inr(item["notes"]),
             font=f_row,
             fill=white,
-            anchor="mm",
+            anchor="rm",
         )
         draw.text(
             (col_amt, cy),
@@ -454,6 +474,7 @@ def generate_receipt_image(
     draw.line([(inner_x0, y), (inner_x1, y)], fill=divider, width=2)
     y += 22
 
+    # Summary card with auto-fitting fonts so Total Notes and Grand Total never overlap
     draw.rounded_rectangle(
         [inner_x0, y, inner_x1, y + summary_h],
         radius=16,
@@ -461,12 +482,21 @@ def generate_receipt_image(
         outline=card_border,
         width=1,
     )
+    notes_text = f"{format_inr(total_notes)} Notes"
+    total_text = f"₹{format_inr(grand_total)}"
+    f_sum_notes = fit_font(
+        draw, notes_text, int(inner_w * 0.42), start_size=26, bold=True
+    )
+    f_sum_total = fit_font(
+        draw, total_text, int(inner_w * 0.48), start_size=34, bold=True
+    )
+
     draw.text(
         (inner_x0 + 26, y + 36), "TOTAL NOTES", font=f_sum_label, fill=muted, anchor="lm"
     )
     draw.text(
         (inner_x0 + 26, y + 82),
-        f"{format_inr(total_notes)} Notes",
+        notes_text,
         font=f_sum_notes,
         fill=white,
         anchor="lm",
@@ -476,7 +506,7 @@ def generate_receipt_image(
     )
     draw.text(
         (inner_x1 - 26, y + 80),
-        f"₹{format_inr(grand_total)}",
+        total_text,
         font=f_sum_total,
         fill=gold,
         anchor="rm",
@@ -542,7 +572,6 @@ async def send_text_with_image_button(
         reply_markup=reply_markup,
     )
 
-    # Also cache in user_data in case callback_payload fell back to 'img:cache'
     if rows_data and callback_payload == "img:cache":
         cache = context.user_data.setdefault("receipt_cache", {})
         cache[sent_msg.message_id] = (rows_data, total_notes, grand_total)
@@ -583,7 +612,6 @@ async def handle_generate_image_button(
         parse_mode=ParseMode.HTML,
     )
 
-    # Remove the button once the image has been generated to prevent duplicate taps
     await query.edit_message_reply_markup(reply_markup=None)
 
 
