@@ -241,7 +241,8 @@ def build_text_receipt(
             f"<b>🧾 Cash Breakdown</b>\n"
             f"<pre>{html.escape(pre_body)}</pre>\n"
             f"<b>Total: ₹{format_inr(grand_total)}</b> "
-            f"({format_inr(total_notes)} notes)"
+            f"({format_inr(total_notes)} notes)\n"
+            f"<i>Generated via Telegram Bot • build with ❤️ @bluetoro.dev</i>"
         )
     elif prefix_html:
         response_parts.append(prefix_html.strip())
@@ -348,6 +349,7 @@ def generate_receipt_image(
     white = (244, 247, 252)
     muted = (158, 176, 201)
     green = (46, 204, 113)
+    heart_red = (239, 68, 68)
     divider = (44, 66, 98)
 
     img = Image.new("RGB", (width, height), bg_dark)
@@ -513,13 +515,34 @@ def generate_receipt_image(
     )
     y += summary_h + 24
 
+    # Footer with red heart
     draw.line([(inner_x0, y), (inner_x1, y)], fill=divider, width=1)
+    footer_left = (
+        "Verified Cash Calculation Slip  •  Generated via Telegram Bot  •  build with "
+    )
+    footer_heart = "❤️"
+    footer_right = " @bluetoro.dev"
+
+    w_left = draw.textlength(footer_left, font=f_footer)
+    w_heart = draw.textlength(footer_heart, font=f_footer)
+    w_right = draw.textlength(footer_right, font=f_footer)
+    footer_x = ((inner_x0 + inner_x1) - (w_left + w_heart + w_right)) / 2
+    footer_y = y + 26
+
+    draw.text((footer_x, footer_y), footer_left, font=f_footer, fill=muted, anchor="lm")
     draw.text(
-        ((inner_x0 + inner_x1) // 2, y + 26),
-        "Verified Cash Calculation Slip  •  Generated via Telegram Bot",
+        (footer_x + w_left, footer_y),
+        footer_heart,
+        font=f_footer,
+        fill=heart_red,
+        anchor="lm",
+    )
+    draw.text(
+        (footer_x + w_left + w_heart, footer_y),
+        footer_right,
         font=f_footer,
         fill=muted,
-        anchor="mm",
+        anchor="lm",
     )
 
     buffer = io.BytesIO()
@@ -603,7 +626,8 @@ async def handle_generate_image_button(
     image_buf = generate_receipt_image(rows_data, total_notes, grand_total)
     caption = (
         f"<b>🧾 Total: ₹{format_inr(grand_total)}</b> "
-        f"({format_inr(total_notes)} notes)"
+        f"({format_inr(total_notes)} notes)\n"
+        f"<i>Generated via Telegram Bot • build with ❤️ @bluetoro.dev</i>"
     )
 
     await query.message.reply_photo(
